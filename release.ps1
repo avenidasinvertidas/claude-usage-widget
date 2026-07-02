@@ -13,6 +13,16 @@ $ErrorActionPreference = 'Stop'
 
 if ($Version -notmatch '^\d+\.\d+\.\d+$') { throw "Versao invalida: usa o formato 1.2.3" }
 
+# Localiza o GitHub CLI mesmo em terminais abertos antes da instalacao (PATH antigo)
+$gh = $null
+$ghCmd = Get-Command gh -ErrorAction SilentlyContinue
+if ($ghCmd) { $gh = $ghCmd.Source }
+if (-not $gh) {
+    $ghDefault = 'C:\Program Files\GitHub CLI\gh.exe'
+    if (Test-Path $ghDefault) { $gh = $ghDefault }
+}
+if (-not $gh) { throw "GitHub CLI (gh) nao encontrado. Instala com: winget install GitHub.cli" }
+
 $src = Join-Path $PSScriptRoot 'Program.cs'
 $code = Get-Content $src -Raw -Encoding UTF8
 
@@ -41,8 +51,9 @@ if ($LASTEXITCODE -ne 0) { throw "A compilacao falhou." }
 if ($Notes -eq "") { $Notes = "Versao $Version" }
 
 # Publica
-gh release create ("v" + $Version) (Join-Path $PSScriptRoot 'ClaudeUsage.exe') `
+& $gh release create ("v" + $Version) (Join-Path $PSScriptRoot 'ClaudeUsage.exe') `
     --repo $repo --title ("v" + $Version) --notes $Notes
+if ($LASTEXITCODE -ne 0) { throw "O gh release create falhou." }
 
 if ($wasRunning) { Start-Process (Join-Path $PSScriptRoot 'ClaudeUsage.exe') }
 
