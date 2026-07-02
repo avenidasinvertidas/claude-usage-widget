@@ -26,6 +26,14 @@ $repo = $Matches[1]
 $code = $code -replace 'public const string Version = "[^"]+"', ('public const string Version = "' + $Version + '"')
 [System.IO.File]::WriteAllText($src, $code, (New-Object System.Text.UTF8Encoding($true)))
 
+# O widget em execucao bloqueia a escrita do exe: para antes, relanca depois
+$wasRunning = $false
+if (Get-Process ClaudeUsage -ErrorAction SilentlyContinue) {
+    $wasRunning = $true
+    Stop-Process -Name ClaudeUsage -Force
+    Start-Sleep -Milliseconds 800
+}
+
 # Compila
 cmd /c (Join-Path $PSScriptRoot 'build.cmd')
 if ($LASTEXITCODE -ne 0) { throw "A compilacao falhou." }
@@ -35,6 +43,8 @@ if ($Notes -eq "") { $Notes = "Versao $Version" }
 # Publica
 gh release create ("v" + $Version) (Join-Path $PSScriptRoot 'ClaudeUsage.exe') `
     --repo $repo --title ("v" + $Version) --notes $Notes
+
+if ($wasRunning) { Start-Process (Join-Path $PSScriptRoot 'ClaudeUsage.exe') }
 
 Write-Host ""
 Write-Host "Publicado: v$Version em $repo - os widgets instalados atualizam-se sozinhos em ~24 h (ou via 'Procurar atualizacoes')."
