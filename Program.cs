@@ -33,7 +33,7 @@ namespace ClaudeUsageWidget
 
         // "dono/repo" público no GitHub onde as releases são publicadas.
         // Vazio = verificação de atualizações desligada.
-        public const string UpdateRepo = "";
+        public const string UpdateRepo = "avenidasinvertidas/claude-usage-widget";
     }
 
     static class Program
