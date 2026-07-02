@@ -1,4 +1,4 @@
-// Claude Usage Widget — ícone na área de notificação com o consumo do Claude.
+﻿// Claude Usage Widget — ícone na área de notificação com o consumo do Claude.
 // Lê o token OAuth do Claude Code (~/.claude/.credentials.json) e consulta o
 // endpoint de utilização (o mesmo que alimenta o /usage do Claude Code).
 // Compilado com o csc.exe do .NET Framework 4.8 embutido no Windows (C# 5).
