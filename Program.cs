@@ -29,7 +29,7 @@ namespace ClaudeUsageWidget
 {
     static class AppInfo
     {
-        public const string Version = "1.3.0";
+        public const string Version = "1.4.0";
 
         // "dono/repo" público no GitHub onde as releases são publicadas.
         // Vazio = verificação de atualizações desligada.
@@ -43,6 +43,16 @@ namespace ClaudeUsageWidget
         {
             bool preview = args != null && Array.IndexOf(args, "--preview") >= 0;
             bool updated = args != null && Array.IndexOf(args, "--updated") >= 0;
+
+            // Diagnóstico: desenha os três separadores para PNG com os dados reais
+            int snap = args != null ? Array.IndexOf(args, "--snapshot") : -1;
+            if (snap >= 0 && snap + 1 < args.Length)
+            {
+                Application.EnableVisualStyles();
+                ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+                DetailForm.Snapshot(args[snap + 1]);
+                return;
+            }
 
             // Instância única. Após uma atualização, a instância nova espera
             // alguns segundos que a antiga saia e liberte o mutex.
@@ -507,18 +517,23 @@ namespace ClaudeUsageWidget
             try
             {
                 if (!File.Exists(PathFile)) return;
-                string s = File.ReadAllText(PathFile).Trim();
+                string[] lines = File.ReadAllText(PathFile).Split(new char[] { '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                string s = lines.Length > 0 ? lines[0].Trim() : "";
                 if (s == "ring" || s == "number") IconStyle = s;
+                int t;
+                if (lines.Length > 1 && int.TryParse(lines[1].Trim(), out t) && t >= 0 && t <= 2) Tab = t;
             }
             catch { }
         }
+
+        public static int Tab = 0; // separador aberto da última vez
 
         public static void Save()
         {
             try
             {
                 Directory.CreateDirectory(Logger.Dir);
-                File.WriteAllText(PathFile, IconStyle);
+                File.WriteAllText(PathFile, IconStyle + "\n" + Tab);
             }
             catch { }
         }
@@ -552,6 +567,24 @@ namespace ClaudeUsageWidget
         System.Windows.Forms.Timer updateTimer;
         IntPtr currentIconHandle = IntPtr.Zero;
 
+        // Sessões (tokens) e ponto de situação
+        List<SessionInfo> sessions;
+        TokenSummary tokenSummary;
+        volatile bool scanningSessions;
+        List<ProjectStatus> projects = new List<ProjectStatus>();
+        Dictionary<string, List<WorktreeIssue>> gitByFolder = new Dictionary<string, List<WorktreeIssue>>(StringComparer.OrdinalIgnoreCase);
+        DateTime? gitAt;
+        volatile bool loadingStatus;
+        volatile bool scanningGit;
+        bool statusDirty;
+        System.Windows.Forms.Timer sessionTimer;
+        System.Windows.Forms.Timer gitTimer;
+        System.Windows.Forms.Timer reloadDebounce;
+        FileSystemWatcher statusWatcher;
+        bool taskAlert;     // há tarefas atrasadas ou para hoje → ponto vermelho no ícone
+        int urgentCount;
+        bool openTasksOnBalloon;
+
         public TrayContext(bool preview, bool justUpdated)
         {
             previewPending = preview;
@@ -572,6 +605,18 @@ namespace ClaudeUsageWidget
 
             ContextMenuStrip menu = new ContextMenuStrip();
             menu.Items.Add("Ver detalhe", null, delegate { ToggleDetail(); });
+            // Só para quem usa o ponto de situação (a pasta existe)
+            ToolStripItem miTasks = menu.Items.Add("Ponto de situação", null, delegate { OpenTab(2); });
+            ToolStripItem miTasksDir = menu.Items.Add("Abrir pasta do ponto de situação", null, delegate
+            {
+                DetailForm.OpenFolder(StatusStore.Dir);
+            });
+            menu.Opening += delegate
+            {
+                bool has = Directory.Exists(StatusStore.Dir);
+                miTasks.Visible = has;
+                miTasksDir.Visible = has;
+            };
             menu.Items.Add("Atualizar agora", null, delegate { RefreshNow(); });
             menu.Items.Add(new ToolStripSeparator());
             menu.Items.Add(styleMenu);
@@ -589,6 +634,8 @@ namespace ClaudeUsageWidget
             trayIcon.ContextMenuStrip = menu;
             trayIcon.Visible = true;
             trayIcon.MouseUp += OnTrayMouseUp;
+            trayIcon.BalloonTipClicked += delegate { if (openTasksOnBalloon) OpenTab(2); };
+            trayIcon.BalloonTipClosed += delegate { openTasksOnBalloon = false; };
             SetIcon("?", 0, Theme.Neutral);
             SetTooltip("Claude Usage — a obter dados...");
 
@@ -616,6 +663,7 @@ namespace ClaudeUsageWidget
 
             ShowFirstRunTip();
             StartFetch();
+            InitStatusAndSessions();
 
             if (justUpdated)
                 trayIcon.ShowBalloonTip(6000, "Claude Usage Widget",
@@ -684,6 +732,217 @@ namespace ClaudeUsageWidget
             backoff = 0;
             timer.Interval = PollIntervalMs;
             StartFetch();
+            StartSessionScan();
+            StartStatusLoad(true);
+        }
+
+        void OpenTab(int t)
+        {
+            if (detail == null) detail = new DetailForm(RefreshNow);
+            PushAllToDetail();
+            detail.ShowTab(t);
+            if (!detail.Visible) detail.ShowNearTray();
+            StartSessionScan();
+        }
+
+        void PushAllToDetail()
+        {
+            detail.SetUsage(last, stale, statusNote);
+            if (sessions != null) detail.SetSessions(sessions, tokenSummary);
+            detail.SetProjects(projects, gitAt, scanningGit);
+        }
+
+        // ------------------------------------------- sessões e ponto de situação
+
+        void InitStatusAndSessions()
+        {
+            sessionTimer = new System.Windows.Forms.Timer();
+            sessionTimer.Interval = 60 * 1000;
+            sessionTimer.Tick += delegate
+            {
+                // Com o painel fechado basta de 3 em 3 minutos
+                if ((detail != null && detail.Visible) || DateTime.Now.Minute % 3 == 0) StartSessionScan();
+            };
+            sessionTimer.Start();
+
+            gitTimer = new System.Windows.Forms.Timer();
+            gitTimer.Interval = 5 * 60 * 1000;
+            gitTimer.Tick += delegate { StartStatusLoad(true); };
+            gitTimer.Start();
+
+            reloadDebounce = new System.Windows.Forms.Timer();
+            reloadDebounce.Interval = 700;
+            reloadDebounce.Tick += delegate { reloadDebounce.Stop(); StartStatusLoad(false); };
+
+            try
+            {
+                if (!Directory.Exists(StatusStore.Dir)) throw new DirectoryNotFoundException("sem pasta (ponto de situação não usado)");
+                statusWatcher = new FileSystemWatcher(StatusStore.Dir, "*.json");
+                statusWatcher.NotifyFilter = NotifyFilters.LastWrite | NotifyFilters.FileName | NotifyFilters.Size;
+                FileSystemEventHandler h = delegate
+                {
+                    try { invokeTarget.BeginInvoke((MethodInvoker)delegate { reloadDebounce.Stop(); reloadDebounce.Start(); }); } catch { }
+                };
+                statusWatcher.Changed += h;
+                statusWatcher.Created += h;
+                statusWatcher.Deleted += h;
+                statusWatcher.Renamed += delegate { try { invokeTarget.BeginInvoke((MethodInvoker)delegate { reloadDebounce.Stop(); reloadDebounce.Start(); }); } catch { } };
+                statusWatcher.EnableRaisingEvents = true;
+            }
+            catch (Exception ex) { Logger.Log("Watcher do ponto de situação: " + ex.Message); }
+
+            StartStatusLoad(true);
+            StartSessionScan();
+        }
+
+        void StartSessionScan()
+        {
+            if (scanningSessions) return;
+            scanningSessions = true;
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<SessionInfo> list = null;
+                TokenSummary sum = null;
+                try { list = SessionScanner.Scan(out sum); }
+                catch (Exception ex) { Logger.Log("Sessões: " + ex.Message); }
+                try
+                {
+                    invokeTarget.BeginInvoke((MethodInvoker)delegate
+                    {
+                        scanningSessions = false;
+                        if (list == null) return;
+                        sessions = list;
+                        tokenSummary = sum;
+                        if (detail != null) detail.SetSessions(sessions, tokenSummary);
+                    });
+                }
+                catch { scanningSessions = false; }
+            });
+        }
+
+        // withGit=false: só relê os JSON (rápido, quando um chat escreve); true: também o git
+        void StartStatusLoad(bool withGit)
+        {
+            if (loadingStatus) { statusDirty = true; return; }
+            loadingStatus = true;
+            if (withGit && !scanningGit) scanningGit = true; else withGit = false;
+            if (detail != null && withGit) detail.SetProjects(projects, gitAt, true);
+
+            ThreadPool.QueueUserWorkItem(delegate
+            {
+                List<ProjectStatus> list = null;
+                try { list = StatusStore.Load(); }
+                catch (Exception ex) { Logger.Log("Ponto de situação: " + ex.Message); }
+                try { invokeTarget.BeginInvoke((MethodInvoker)delegate { ApplyStatus(list); }); }
+                catch { loadingStatus = false; }
+
+                if (!withGit || list == null) return;
+                Dictionary<string, List<WorktreeIssue>> git = new Dictionary<string, List<WorktreeIssue>>(StringComparer.OrdinalIgnoreCase);
+                foreach (ProjectStatus p in list)
+                {
+                    if (string.IsNullOrEmpty(p.Folder)) continue;
+                    string key = StatusStore.NormPath(p.Folder);
+                    if (git.ContainsKey(key)) continue;
+                    try { git[key] = GitScanner.Scan(p.Folder.Replace('/', '\\')); }
+                    catch (Exception ex) { Logger.Log("Git " + p.Folder + ": " + ex.Message); }
+                }
+                try
+                {
+                    invokeTarget.BeginInvoke((MethodInvoker)delegate
+                    {
+                        scanningGit = false;
+                        gitByFolder = git;
+                        gitAt = DateTime.Now;
+                        ApplyGit();
+                    });
+                }
+                catch { scanningGit = false; }
+            });
+        }
+
+        void ApplyStatus(List<ProjectStatus> list)
+        {
+            loadingStatus = false;
+            if (list != null)
+            {
+                projects = list;
+                ApplyGit();
+            }
+            if (statusDirty) { statusDirty = false; StartStatusLoad(false); }
+        }
+
+        void ApplyGit()
+        {
+            foreach (ProjectStatus p in projects)
+            {
+                List<WorktreeIssue> g;
+                p.Git = (!string.IsNullOrEmpty(p.Folder) && gitByFolder.TryGetValue(StatusStore.NormPath(p.Folder), out g)) ? g : null;
+            }
+            StatusStore.LinkGit(projects);
+
+            urgentCount = 0;
+            foreach (ProjectStatus p in projects) foreach (TaskItem t in p.Tasks) if (t.Urgent) urgentCount++;
+            bool alert = false;
+            foreach (ProjectStatus p in projects) foreach (TaskItem t in p.Tasks) { int? d = t.DaysLeft; if (d.HasValue && d.Value <= 0) alert = true; }
+            if (alert != taskAlert) { taskAlert = alert; RefreshUi(); }
+            else RefreshTooltipOnly();
+
+            if (detail != null) detail.SetProjects(projects, gitAt, scanningGit);
+            NotifyDeadlines();
+        }
+
+        // Um aviso por dia e por tarefa: prazos de hoje/amanhã e atrasados
+        void NotifyDeadlines()
+        {
+            string file = Path.Combine(Logger.Dir, "avisos.txt");
+            string today = DateTime.Now.ToString("yyyy-MM-dd");
+            HashSet<string> sent = new HashSet<string>();
+            try
+            {
+                if (File.Exists(file))
+                    foreach (string l in File.ReadAllLines(file))
+                        if (l.StartsWith(today + "|")) sent.Add(l);
+            }
+            catch { }
+
+            List<TaskItem> fresh = new List<TaskItem>();
+            List<string> newLines = new List<string>();
+            foreach (ProjectStatus p in projects)
+                foreach (TaskItem t in p.Tasks)
+                {
+                    if (!t.Urgent) continue;
+                    string line = today + "|" + p.Name + "|" + t.Id;
+                    if (sent.Contains(line)) continue;
+                    fresh.Add(t);
+                    newLines.Add(line);
+                }
+            if (fresh.Count == 0) return;
+
+            fresh.Sort(delegate (TaskItem a, TaskItem b) { return a.DaysLeft.Value.CompareTo(b.DaysLeft.Value); });
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < fresh.Count && i < 3; i++)
+            {
+                Color c;
+                sb.Append("• ").Append(fresh[i].Title).Append(" (").Append(Fmt.DueText(fresh[i], out c)).Append(")\n");
+            }
+            if (fresh.Count > 3) sb.Append("+ ").Append(fresh.Count - 3).Append(" outras");
+            string title = fresh.Count == 1 ? "1 tarefa com prazo" : fresh.Count + " tarefas com prazo";
+            openTasksOnBalloon = true;
+            trayIcon.ShowBalloonTip(10000, title, sb.ToString().TrimEnd('\n'), ToolTipIcon.Warning);
+
+            try
+            {
+                Directory.CreateDirectory(Logger.Dir);
+                List<string> keep = new List<string>(sent);
+                keep.AddRange(newLines);
+                File.WriteAllLines(file, keep.ToArray());
+            }
+            catch { }
+        }
+
+        void RefreshTooltipOnly()
+        {
+            RefreshUi();
         }
 
         void SetIconStyle(string style)
@@ -709,8 +968,9 @@ namespace ClaudeUsageWidget
         {
             if (detail == null) detail = new DetailForm(RefreshNow);
             if (detail.Visible) { detail.Hide(); return; }
-            detail.SetData(last, stale, statusNote);
+            PushAllToDetail();
             detail.ShowNearTray();
+            StartSessionScan();
         }
 
         void StartFetch()
@@ -802,6 +1062,7 @@ namespace ClaudeUsageWidget
                 if (binding != null && binding.ResetsAt.HasValue)
                     tip += "\n" + bindName + " reinicia " + FmtReset(binding.ResetsAt);
             }
+            if (urgentCount > 0) tip += "\n" + urgentCount + (urgentCount == 1 ? " tarefa com prazo" : " tarefas com prazo");
             SetTooltip(tip);
 
             // Aviso único ao passar dos 90% (com histerese para voltar a armar)
@@ -820,7 +1081,7 @@ namespace ClaudeUsageWidget
                 }
             }
 
-            if (detail != null && detail.Visible) detail.SetData(last, stale, statusNote);
+            if (detail != null) detail.SetUsage(last, stale, statusNote);
         }
 
         static string Pct(double v)
@@ -849,6 +1110,7 @@ namespace ClaudeUsageWidget
             else
                 bmp = RenderBadge(target, text, status);
 
+            if (taskAlert) DrawAlertDot(bmp);
             IntPtr h = bmp.GetHicon();
             Icon icon = Icon.FromHandle(h);
             Icon old = trayIcon.Icon;
@@ -957,6 +1219,20 @@ namespace ClaudeUsageWidget
             return result;
         }
 
+        static void DrawAlertDot(Bitmap bmp)
+        {
+            using (Graphics g = Graphics.FromImage(bmp))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                float d = bmp.Width * 0.42f;
+                RectangleF r = new RectangleF(bmp.Width - d, 0, d, d);
+                using (SolidBrush ring = new SolidBrush(Theme.PanelBg))
+                    g.FillEllipse(ring, r.X - 1, r.Y - 1, r.Width + 2, r.Height + 2);
+                using (SolidBrush b = new SolidBrush(Theme.Critical))
+                    g.FillEllipse(b, r);
+            }
+        }
+
         static Bitmap Downscale(Bitmap big, int target)
         {
             Bitmap outB = new Bitmap(target, target, PixelFormat.Format32bppArgb);
@@ -996,6 +1272,9 @@ namespace ClaudeUsageWidget
         {
             timer.Stop();
             if (updateTimer != null) updateTimer.Stop();
+            if (sessionTimer != null) sessionTimer.Stop();
+            if (gitTimer != null) gitTimer.Stop();
+            if (statusWatcher != null) statusWatcher.Dispose();
             trayIcon.Visible = false;
             trayIcon.Dispose();
             if (detail != null) detail.Dispose();
@@ -1051,365 +1330,6 @@ namespace ClaudeUsageWidget
                 MessageBox.Show("Não foi possível criar o atalho de arranque.\n" + ex.Message,
                     "Claude Usage Widget", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
-        }
-    }
-
-    // -------------------------------------------------------------- painel --
-
-    class DetailForm : Form
-    {
-        [DllImport("dwmapi.dll", PreserveSig = true)]
-        static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
-
-        const int PanelW = 344;
-        const int Pad = 20;
-
-        readonly StatTile tileFive;
-        readonly StatTile tileSeven;
-        readonly MiniRow rowOpus;
-        readonly MiniRow rowSonnet;
-        readonly Label extraLabel;
-        readonly Label noteLabel;
-        readonly Label footerLabel;
-        readonly LinkLabel refreshLink;
-        readonly Action onRefresh;
-
-        public DetailForm(Action onRefreshAction)
-        {
-            onRefresh = onRefreshAction;
-
-            FormBorderStyle = FormBorderStyle.None;
-            ShowInTaskbar = false;
-            StartPosition = FormStartPosition.Manual;
-            TopMost = true;
-            BackColor = Theme.PanelBg;
-            ForeColor = Theme.InkPrimary;
-            Font = new Font("Segoe UI", 9.5f);
-            Width = PanelW;
-
-            int tileW = (PanelW - Pad * 2 - 8) / 2;
-            tileFive = new StatTile("Sessão de 5 h");
-            tileFive.SetBounds(Pad, 52, tileW, 104);
-            tileSeven = new StatTile("Semana");
-            tileSeven.SetBounds(Pad + tileW + 8, 52, tileW, 104);
-            Controls.Add(tileFive);
-            Controls.Add(tileSeven);
-
-            rowOpus = new MiniRow("Semana — Opus");
-            rowOpus.SetBounds(Pad, 170, PanelW - Pad * 2, 32);
-            rowSonnet = new MiniRow("Semana — Sonnet");
-            rowSonnet.SetBounds(Pad, 206, PanelW - Pad * 2, 32);
-            Controls.Add(rowOpus);
-            Controls.Add(rowSonnet);
-
-            extraLabel = new Label();
-            extraLabel.AutoSize = true;
-            extraLabel.ForeColor = Theme.InkMuted;
-            extraLabel.Font = new Font("Segoe UI", 9f);
-            extraLabel.Left = Pad;
-            Controls.Add(extraLabel);
-
-            noteLabel = new Label();
-            noteLabel.AutoSize = true;
-            noteLabel.MaximumSize = new Size(PanelW - Pad * 2, 0);
-            noteLabel.ForeColor = Theme.Serious;
-            noteLabel.Font = new Font("Segoe UI", 9f);
-            noteLabel.Left = Pad;
-            Controls.Add(noteLabel);
-
-            footerLabel = new Label();
-            footerLabel.AutoSize = true;
-            footerLabel.ForeColor = Theme.InkMuted;
-            footerLabel.Font = new Font("Segoe UI", 8.5f);
-            footerLabel.Left = Pad;
-            Controls.Add(footerLabel);
-
-            refreshLink = new LinkLabel();
-            refreshLink.AutoSize = true;
-            refreshLink.Text = "Atualizar";
-            refreshLink.Font = new Font("Segoe UI", 8.75f);
-            refreshLink.LinkColor = Theme.Accent;
-            refreshLink.ActiveLinkColor = Theme.Lighten(Theme.Accent, 0.25);
-            refreshLink.LinkBehavior = LinkBehavior.HoverUnderline;
-            refreshLink.LinkClicked += delegate
-            {
-                footerLabel.Text = "A atualizar…";
-                if (onRefresh != null) onRefresh();
-            };
-            Controls.Add(refreshLink);
-
-            Relayout();
-        }
-
-        protected override void OnHandleCreated(EventArgs e)
-        {
-            base.OnHandleCreated(e);
-            // Cantos arredondados nativos do Windows 11 (com sombra do sistema)
-            try
-            {
-                int pref = 2; // DWMWCP_ROUND
-                DwmSetWindowAttribute(Handle, 33, ref pref, 4);
-            }
-            catch { }
-        }
-
-        public void SetData(UsageData d, bool stale, string note)
-        {
-            if (d == null)
-            {
-                tileFive.SetValues(null, null, stale);
-                tileSeven.SetValues(null, null, stale);
-                rowOpus.Visible = false;
-                rowSonnet.Visible = false;
-                extraLabel.Text = "";
-                footerLabel.Text = "Sem dados";
-            }
-            else
-            {
-                tileFive.SetValues(WUtil(d.FiveHour), WReset(d.FiveHour), stale);
-                tileSeven.SetValues(WUtil(d.SevenDay), WReset(d.SevenDay), stale);
-                // Janelas por modelo só existem nalguns planos — esconde as vazias
-                rowOpus.Visible = WUtil(d.SevenDayOpus).HasValue;
-                rowSonnet.Visible = WUtil(d.SevenDaySonnet).HasValue;
-                rowOpus.SetValues(WUtil(d.SevenDayOpus), WReset(d.SevenDayOpus), stale);
-                rowSonnet.SetValues(WUtil(d.SevenDaySonnet), WReset(d.SevenDaySonnet), stale);
-
-                if (d.ExtraEnabled && d.ExtraUsed.HasValue && d.ExtraLimit.HasValue)
-                    extraLabel.Text = "Uso extra: " + d.ExtraUsed.Value.ToString("0.##") +
-                        " / " + d.ExtraLimit.Value.ToString("0.##") + " USD";
-                else
-                    extraLabel.Text = "";
-
-                footerLabel.Text = "Atualizado às " + d.FetchedAt.ToString("HH:mm:ss");
-            }
-            noteLabel.Text = string.IsNullOrEmpty(note) ? "" : "⚠  " + note;
-            Relayout();
-            Invalidate();
-        }
-
-        static double? WUtil(UsageWindow w)
-        {
-            return w != null ? w.Utilization : null;
-        }
-
-        static DateTime? WReset(UsageWindow w)
-        {
-            return w != null ? w.ResetsAt : null;
-        }
-
-        void Relayout()
-        {
-            int y = 170; // após cabeçalho (52) + tiles (104) + respiro
-
-            if (rowOpus.Visible) { rowOpus.Top = y; y += 36; }
-            if (rowSonnet.Visible) { rowSonnet.Top = y; y += 36; }
-            y += 4;
-
-            extraLabel.Visible = extraLabel.Text.Length > 0;
-            if (extraLabel.Visible) { extraLabel.Top = y; y += 22; }
-
-            noteLabel.Visible = noteLabel.Text.Length > 0;
-            if (noteLabel.Visible) { noteLabel.Top = y; y += noteLabel.Height + 8; }
-
-            footerLabel.Top = y + 2;
-            refreshLink.Top = y + 1;
-            refreshLink.Left = PanelW - Pad - refreshLink.Width;
-            y += 26;
-
-            Height = y + 8;
-            if (Visible) AnchorToTray();
-        }
-
-        public void ShowNearTray()
-        {
-            AnchorToTray();
-            Show();
-            Activate();
-        }
-
-        void AnchorToTray()
-        {
-            Rectangle wa = Screen.PrimaryScreen.WorkingArea;
-            Location = new Point(wa.Right - Width - 12, wa.Bottom - Height - 12);
-        }
-
-        protected override void OnDeactivate(EventArgs e)
-        {
-            base.OnDeactivate(e);
-            Hide();
-        }
-
-        protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
-        {
-            if (keyData == Keys.Escape) { Hide(); return true; }
-            return base.ProcessCmdKey(ref msg, keyData);
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-
-            // Cabeçalho: ponto da marca + título + plano
-            using (SolidBrush dot = new SolidBrush(Theme.Accent))
-                g.FillEllipse(dot, Pad, 25, 10, 10);
-            using (Font title = new Font("Segoe UI", 12f, FontStyle.Bold))
-            using (SolidBrush ink = new SolidBrush(Theme.InkPrimary))
-                g.DrawString("Claude", title, ink, Pad + 17, 17);
-
-            string plan = Api.SubscriptionType;
-            if (!string.IsNullOrEmpty(plan))
-            {
-                string planText = plan.ToUpperInvariant();
-                using (Font pf = new Font("Segoe UI", 7.5f, FontStyle.Bold))
-                {
-                    SizeF sz = g.MeasureString(planText, pf);
-                    float pw = sz.Width + 14;
-                    float ph = 19;
-                    RectangleF pill = new RectangleF(PanelW - Pad - pw, 21, pw, ph);
-                    using (GraphicsPath pp = Theme.RoundedRect(pill, ph / 2f))
-                    using (Pen border = new Pen(Theme.CardBorder))
-                    using (SolidBrush txt = new SolidBrush(Theme.InkSecondary))
-                    using (StringFormat sf = new StringFormat())
-                    {
-                        sf.Alignment = StringAlignment.Center;
-                        sf.LineAlignment = StringAlignment.Center;
-                        g.DrawPath(border, pp);
-                        g.DrawString(planText, pf, txt, pill, sf);
-                    }
-                }
-            }
-        }
-    }
-
-    // Tile de estatística: rótulo, valor grande em tinta primária, hora de
-    // reinício e medidor — a cor de estado vive no medidor, não no texto.
-    class StatTile : Control
-    {
-        readonly string title;
-        double? pct;
-        DateTime? resetsAt;
-        bool stale;
-
-        static readonly Font TitleFont = new Font("Segoe UI", 9f);
-        static readonly Font ValueFont = new Font("Segoe UI", 16.5f, FontStyle.Bold);
-        static readonly Font ResetTimeFont = new Font("Segoe UI", 8.25f);
-
-        public StatTile(string titleText)
-        {
-            title = titleText;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
-            BackColor = Theme.PanelBg;
-        }
-
-        public void SetValues(double? utilization, DateTime? resets, bool isStale)
-        {
-            pct = utilization;
-            resetsAt = resets;
-            stale = isStale;
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            g.Clear(Theme.PanelBg);
-
-            RectangleF rc = new RectangleF(0, 0, Width - 1, Height - 1);
-            using (GraphicsPath path = Theme.RoundedRect(rc, 10))
-            {
-                using (SolidBrush bg = new SolidBrush(Theme.Card))
-                    g.FillPath(bg, path);
-                using (Pen border = new Pen(Theme.CardBorder))
-                    g.DrawPath(border, path);
-            }
-
-            using (SolidBrush muted = new SolidBrush(Theme.InkMuted))
-                g.DrawString(title, TitleFont, muted, 12, 11);
-
-            bool hasData = pct.HasValue;
-            Color status = hasData ? Theme.ForUtilization(pct.Value) : Theme.Neutral;
-            if (stale) status = Theme.Neutral;
-
-            string valueText = hasData
-                ? ((int)Math.Round(pct.Value)).ToString(CultureInfo.InvariantCulture) + "%"
-                : "—";
-            using (SolidBrush ink = new SolidBrush(hasData ? Theme.InkPrimary : Theme.InkMuted))
-                g.DrawString(valueText, ValueFont, ink, 9, 30);
-
-            string resetText = resetsAt.HasValue ? "reinicia " + TrayContext.FmtReset(resetsAt) : " ";
-            using (SolidBrush sec = new SolidBrush(Theme.InkSecondary))
-                g.DrawString(resetText, ResetTimeFont, sec, 12, 63);
-
-            Theme.DrawMeter(g, new RectangleF(12, Height - 19, Width - 24, 5),
-                hasData ? pct.Value / 100.0 : 0, status, hasData);
-        }
-    }
-
-    // Linha compacta: rótulo à esquerda, valor à direita, medidor fino por baixo.
-    class MiniRow : Control
-    {
-        readonly string title;
-        double? pct;
-        DateTime? resetsAt;
-        bool stale;
-
-        static readonly Font LabelFont = new Font("Segoe UI", 9f);
-        static readonly Font ValueFont = new Font("Segoe UI", 9f, FontStyle.Bold);
-        static readonly Font ResetTimeFont = new Font("Segoe UI", 8.25f);
-
-        public MiniRow(string titleText)
-        {
-            title = titleText;
-            SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
-                     ControlStyles.OptimizedDoubleBuffer, true);
-            BackColor = Theme.PanelBg;
-        }
-
-        public void SetValues(double? utilization, DateTime? resets, bool isStale)
-        {
-            pct = utilization;
-            resetsAt = resets;
-            stale = isStale;
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
-            g.Clear(Theme.PanelBg);
-
-            using (SolidBrush sec = new SolidBrush(Theme.InkSecondary))
-                g.DrawString(title, LabelFont, sec, 0, 1);
-
-            bool hasData = pct.HasValue;
-            Color status = hasData ? Theme.ForUtilization(pct.Value) : Theme.Neutral;
-            if (stale) status = Theme.Neutral;
-
-            string valueText = hasData
-                ? ((int)Math.Round(pct.Value)).ToString(CultureInfo.InvariantCulture) + "%"
-                : "—";
-            SizeF vs = g.MeasureString(valueText, ValueFont);
-            using (SolidBrush ink = new SolidBrush(hasData ? Theme.InkPrimary : Theme.InkMuted))
-                g.DrawString(valueText, ValueFont, ink, Width - vs.Width, 1);
-
-            if (hasData && resetsAt.HasValue)
-            {
-                string resetText = TrayContext.FmtReset(resetsAt);
-                SizeF rs = g.MeasureString(resetText, ResetTimeFont);
-                using (SolidBrush muted = new SolidBrush(Theme.InkMuted))
-                    g.DrawString(resetText, ResetTimeFont, muted, Width - vs.Width - rs.Width - 6, 2.5f);
-            }
-
-            Theme.DrawMeter(g, new RectangleF(0, Height - 8, Width, 3),
-                hasData ? pct.Value / 100.0 : 0, status, hasData);
         }
     }
 }
