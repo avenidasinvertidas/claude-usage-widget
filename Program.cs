@@ -29,7 +29,7 @@ namespace ClaudeUsageWidget
 {
     static class AppInfo
     {
-        public const string Version = "1.4.0";
+        public const string Version = "1.4.1";
 
         // "dono/repo" público no GitHub onde as releases são publicadas.
         // Vazio = verificação de atualizações desligada.
