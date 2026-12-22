@@ -50,6 +50,7 @@ namespace ClaudeUsageWidget
             {
                 Application.EnableVisualStyles();
                 ServicePointManager.SecurityProtocol = ServicePointManager.SecurityProtocol | SecurityProtocolType.Tls12;
+                Settings.Load();
                 DetailForm.Snapshot(args[snap + 1]);
                 return;
             }
@@ -522,18 +523,24 @@ namespace ClaudeUsageWidget
                 if (s == "ring" || s == "number") IconStyle = s;
                 int t;
                 if (lines.Length > 1 && int.TryParse(lines[1].Trim(), out t) && t >= 0 && t <= 2) Tab = t;
+                if (lines.Length > 2)
+                    foreach (string r in lines[2].Split('|'))
+                        if (r.Trim().Length > 0) Roots.Add(r.Trim());
             }
             catch { }
         }
 
         public static int Tab = 0; // separador aberto da última vez
 
+        // Pastas raiz dos projetos a mostrar no ponto de situação (vazio = todas)
+        public static readonly List<string> Roots = new List<string>();
+
         public static void Save()
         {
             try
             {
                 Directory.CreateDirectory(Logger.Dir);
-                File.WriteAllText(PathFile, IconStyle + "\n" + Tab);
+                File.WriteAllText(PathFile, IconStyle + "\n" + Tab + "\n" + string.Join("|", Roots.ToArray()));
             }
             catch { }
         }
@@ -581,6 +588,9 @@ namespace ClaudeUsageWidget
         System.Windows.Forms.Timer gitTimer;
         System.Windows.Forms.Timer reloadDebounce;
         FileSystemWatcher statusWatcher;
+        Dictionary<string, string> repoByFolder = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, PrInfo> prCache = new Dictionary<string, PrInfo>(StringComparer.OrdinalIgnoreCase);
+        int reviewCount;    // tarefas com resposta nova no PR
         bool taskAlert;     // há tarefas atrasadas ou para hoje → ponto vermelho no ícone
         int urgentCount;
         bool openTasksOnBalloon;
@@ -611,11 +621,16 @@ namespace ClaudeUsageWidget
             {
                 DetailForm.OpenFolder(StatusStore.Dir);
             });
+            ToolStripMenuItem miRoots = new ToolStripMenuItem("Pastas dos projetos");
+            miRoots.DropDownItems.Add("(a carregar)");
+            miRoots.DropDownOpening += delegate { BuildRootsMenu(miRoots); };
+            menu.Items.Add(miRoots);
             menu.Opening += delegate
             {
                 bool has = Directory.Exists(StatusStore.Dir);
                 miTasks.Visible = has;
                 miTasksDir.Visible = has;
+                miRoots.Visible = has;
             };
             menu.Items.Add("Atualizar agora", null, delegate { RefreshNow(); });
             menu.Items.Add(new ToolStripSeparator());
@@ -736,6 +751,81 @@ namespace ClaudeUsageWidget
             StartStatusLoad(true);
         }
 
+        // Submenu: "Todas", as pastas escolhidas (clicar tira), sugestões e "Acrescentar pasta…"
+        void BuildRootsMenu(ToolStripMenuItem parent)
+        {
+            parent.DropDownItems.Clear();
+            ToolStripMenuItem all = new ToolStripMenuItem("Todas as pastas");
+            all.Checked = Settings.Roots.Count == 0;
+            all.Click += delegate { Settings.Roots.Clear(); RootsChanged(); };
+            parent.DropDownItems.Add(all);
+            parent.DropDownItems.Add(new ToolStripSeparator());
+
+            foreach (string r in Settings.Roots)
+            {
+                string root = r;
+                ToolStripMenuItem it = new ToolStripMenuItem(root);
+                it.Checked = true;
+                it.ToolTipText = "Clicar para deixar de mostrar";
+                it.Click += delegate { Settings.Roots.Remove(root); RootsChanged(); };
+                parent.DropDownItems.Add(it);
+            }
+
+            // Sugestões: a pasta de cada projeto escondido ou mostrado, subindo até à do Ambiente de Trabalho
+            List<string> sugg = new List<string>();
+            foreach (string f in StatusStore.AllFolders)
+            {
+                string s = SuggestRoot(f);
+                if (s == null || sugg.Exists(delegate (string x) { return string.Equals(x, s, StringComparison.OrdinalIgnoreCase); })) continue;
+                bool chosen = false;
+                foreach (string r in Settings.Roots) if (string.Equals(StatusStore.NormPath(r), s, StringComparison.OrdinalIgnoreCase)) chosen = true;
+                if (!chosen) sugg.Add(s);
+            }
+            foreach (string s in sugg)
+            {
+                string root = s;
+                ToolStripMenuItem it = new ToolStripMenuItem(root);
+                it.Click += delegate { Settings.Roots.Add(root); RootsChanged(); };
+                parent.DropDownItems.Add(it);
+            }
+
+            parent.DropDownItems.Add(new ToolStripSeparator());
+            parent.DropDownItems.Add("Acrescentar pasta…", null, delegate
+            {
+                using (FolderBrowserDialog dlg = new FolderBrowserDialog())
+                {
+                    dlg.Description = "Pasta raiz dos projetos a mostrar no ponto de situação";
+                    dlg.ShowNewFolderButton = false;
+                    if (dlg.ShowDialog() == DialogResult.OK && dlg.SelectedPath.Length > 0)
+                    {
+                        Settings.Roots.Add(StatusStore.NormPath(dlg.SelectedPath));
+                        RootsChanged();
+                    }
+                }
+            });
+        }
+
+        // Sugere a pasta logo abaixo do Ambiente de Trabalho (ex.: Desktop\Projects), ou o pai
+        static string SuggestRoot(string folder)
+        {
+            string f = StatusStore.NormPath(folder);
+            if (f.Length == 0) return null;
+            string desk = StatusStore.NormPath(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory));
+            if (f.StartsWith(desk + "\\", StringComparison.OrdinalIgnoreCase))
+            {
+                string rest = f.Substring(desk.Length + 1);
+                int i = rest.IndexOf('\\');
+                return desk + "\\" + (i >= 0 ? rest.Substring(0, i) : rest);
+            }
+            return Path.GetDirectoryName(f);
+        }
+
+        void RootsChanged()
+        {
+            Settings.Save();
+            StartStatusLoad(true);
+        }
+
         void OpenTab(int t)
         {
             if (detail == null) detail = new DetailForm(RefreshNow);
@@ -846,12 +936,43 @@ namespace ClaudeUsageWidget
                     try { git[key] = GitScanner.Scan(p.Folder.Replace('/', '\\')); }
                     catch (Exception ex) { Logger.Log("Git " + p.Folder + ": " + ex.Message); }
                 }
+                // PRs: respostas de quem revê (só se houver revisores.cfg)
+                Dictionary<string, string> repos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                Dictionary<string, PrInfo> prs = new Dictionary<string, PrInfo>(StringComparer.OrdinalIgnoreCase);
+                try
+                {
+                    List<Reviewer> reviewers = GhScanner.LoadReviewers();
+                    if (reviewers.Count > 0)
+                    {
+                        foreach (ProjectStatus p in list)
+                        {
+                            if (string.IsNullOrEmpty(p.Folder)) continue;
+                            string key = StatusStore.NormPath(p.Folder);
+                            if (repos.ContainsKey(key) || !Directory.Exists(key)) continue;
+                            string r = GhScanner.RepoOf(key);
+                            if (r != null) repos[key] = r;
+                        }
+                        HashSet<string> wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        foreach (ProjectStatus p in list)
+                            foreach (TaskItem t in p.Tasks)
+                            {
+                                if (t.Done) continue;
+                                string k = StatusStore.PrKey(t, repos);
+                                if (k != null) wanted.Add(k);
+                            }
+                        prs = GhScanner.Fetch(wanted, reviewers);
+                    }
+                }
+                catch (Exception ex) { Logger.Log("PRs: " + ex.Message); }
+
                 try
                 {
                     invokeTarget.BeginInvoke((MethodInvoker)delegate
                     {
                         scanningGit = false;
                         gitByFolder = git;
+                        repoByFolder = repos;
+                        prCache = prs;
                         gitAt = DateTime.Now;
                         ApplyGit();
                     });
@@ -879,16 +1000,58 @@ namespace ClaudeUsageWidget
                 p.Git = (!string.IsNullOrEmpty(p.Folder) && gitByFolder.TryGetValue(StatusStore.NormPath(p.Folder), out g)) ? g : null;
             }
             StatusStore.LinkGit(projects);
+            StatusStore.LinkPrs(projects, repoByFolder, prCache);
 
             urgentCount = 0;
             foreach (ProjectStatus p in projects) foreach (TaskItem t in p.Tasks) if (t.Urgent) urgentCount++;
-            bool alert = false;
+            reviewCount = 0;
+            foreach (ProjectStatus p in projects) foreach (TaskItem t in p.Tasks) if (t.ReviewNews || t.MergedNews) reviewCount++;
+            bool alert = reviewCount > 0;
             foreach (ProjectStatus p in projects) foreach (TaskItem t in p.Tasks) { int? d = t.DaysLeft; if (d.HasValue && d.Value <= 0) alert = true; }
             if (alert != taskAlert) { taskAlert = alert; RefreshUi(); }
             else RefreshTooltipOnly();
 
             if (detail != null) detail.SetProjects(projects, gitAt, scanningGit);
             NotifyDeadlines();
+            NotifyReviews();
+        }
+
+        // Um aviso por resposta nova (chave = tarefa + hora da resposta)
+        void NotifyReviews()
+        {
+            string file = Path.Combine(Logger.Dir, "avisos-pr.txt");
+            HashSet<string> sent = new HashSet<string>();
+            try { if (File.Exists(file)) foreach (string l in File.ReadAllLines(file)) sent.Add(l); } catch { }
+
+            List<TaskItem> fresh = new List<TaskItem>();
+            List<string> newKeys = new List<string>();
+            foreach (ProjectStatus p in projects)
+                foreach (TaskItem t in p.Tasks)
+                {
+                    if (!t.ReviewNews && !t.MergedNews) continue;
+                    string k = p.Name + "|" + t.Id + "|" + (t.MergedNews ? "fundido" : t.PrInfo.LastReviewAt.Value.ToString("s"));
+                    if (sent.Contains(k)) continue;
+                    fresh.Add(t);
+                    newKeys.Add(k);
+                }
+            if (fresh.Count == 0) return;
+
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < fresh.Count && i < 3; i++)
+                sb.Append("• ").Append(Fmt.ReviewText(fresh[i])).Append(": ").Append(fresh[i].Title).Append("\n");
+            if (fresh.Count > 3) sb.Append("+ ").Append(fresh.Count - 3).Append(" outras");
+            openTasksOnBalloon = true;
+            trayIcon.ShowBalloonTip(10000, fresh.Count == 1 ? "Resposta num PR" : fresh.Count + " respostas nos PRs",
+                sb.ToString().TrimEnd('\n'), ToolTipIcon.Info);
+            try
+            {
+                Directory.CreateDirectory(Logger.Dir);
+                List<string> keep = new List<string>(sent);
+                keep.AddRange(newKeys);
+                if (keep.Count > 500) keep = keep.GetRange(keep.Count - 500, 500);
+                File.WriteAllLines(file, keep.ToArray());
+            }
+            catch { }
         }
 
         // Um aviso por dia e por tarefa: prazos de hoje/amanhã e atrasados
@@ -1063,6 +1226,7 @@ namespace ClaudeUsageWidget
                     tip += "\n" + bindName + " reinicia " + FmtReset(binding.ResetsAt);
             }
             if (urgentCount > 0) tip += "\n" + urgentCount + (urgentCount == 1 ? " tarefa com prazo" : " tarefas com prazo");
+            if (reviewCount > 0) tip += "\n" + reviewCount + (reviewCount == 1 ? " resposta nos PRs" : " respostas nos PRs");
             SetTooltip(tip);
 
             // Aviso único ao passar dos 90% (com histerese para voltar a armar)

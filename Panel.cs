@@ -111,6 +111,16 @@ namespace ClaudeUsageWidget
             foreach (ProjectStatus p in ps)
                 if (!string.IsNullOrEmpty(p.Folder)) p.Git = GitScanner.Scan(p.Folder.Replace('/', '\\'));
             StatusStore.LinkGit(ps);
+            Dictionary<string, string> repos = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> wanted = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (ProjectStatus p in ps)
+                if (!string.IsNullOrEmpty(p.Folder) && !repos.ContainsKey(StatusStore.NormPath(p.Folder)))
+                {
+                    string r = GhScanner.RepoOf(StatusStore.NormPath(p.Folder));
+                    if (r != null) repos[StatusStore.NormPath(p.Folder)] = r;
+                }
+            foreach (ProjectStatus p in ps) foreach (TaskItem t in p.Tasks) { string k = StatusStore.PrKey(t, repos); if (k != null && !t.Done) wanted.Add(k); }
+            StatusStore.LinkPrs(ps, repos, GhScanner.Fetch(wanted, GhScanner.LoadReviewers()));
             File.WriteAllText(Path.Combine(dir, "tempos.txt"), "sessoes " + tScan.TotalSeconds + "s, git " + (DateTime.Now - t1).TotalSeconds + "s, sessoes=" + ss.Count);
 
             DetailForm f = new DetailForm(null);
@@ -118,6 +128,8 @@ namespace ClaudeUsageWidget
             f.SetSessions(ss, sum);
             f.SetProjects(ps, DateTime.Now, false);
             if (ss.Count > 0) f.expanded.Add("s:" + ss[0].Id);
+            f.filter = Environment.GetEnvironmentVariable("SNAP_FILTER");
+            if (f.filter != null) goto done;
             foreach (ProjectStatus p in ps)
             {
                 if (p.Git != null && p.Git.Count > 0) f.expanded.Add("g:" + p.FilePath);
@@ -548,7 +560,12 @@ namespace ClaudeUsageWidget
             if (footerOverride != null) left = footerOverride;
             else if (tab == 0) left = usage != null ? "Atualizado às " + usage.FetchedAt.ToString("HH:mm") : "Sem dados";
             else if (tab == 1) left = sessionsAt.HasValue ? "Últimos 7 dias · lido às " + sessionsAt.Value.ToString("HH:mm") : "A ler transcrições…";
-            else left = gitRunning ? "A verificar o git…" : (gitAt.HasValue ? "Git verificado às " + gitAt.Value.ToString("HH:mm") : "Git por verificar");
+            else
+            {
+                left = gitRunning ? "A verificar o git…" : (gitAt.HasValue ? "Git verificado às " + gitAt.Value.ToString("HH:mm") : "Git por verificar");
+                int hid = StatusStore.HiddenCount;
+                if (hid > 0) left += " · " + hid + (hid == 1 ? " projeto escondido" : " projetos escondidos");
+            }
             Txt(g, left, F(11.5f, false), Theme.InkMuted, Pad, y + 4);
 
             float right = W - Pad;
@@ -828,10 +845,11 @@ namespace ClaudeUsageWidget
 
             // Contagens globais para os filtros
             Dictionary<string, int> counts = new Dictionary<string, int>();
-            int overdue = 0, stale = 0;
+            int overdue = 0, stale = 0, news = 0;
             foreach (ProjectStatus p in projects)
                 foreach (TaskItem t in p.Tasks)
                 {
+                    if (t.ReviewNews || t.MergedNews) news++;
                     if (t.Overdue) overdue++;
                     if (t.Stale) stale++;
                     if (t.Done) continue;
@@ -842,6 +860,7 @@ namespace ClaudeUsageWidget
             float cx = Pad, cy = y;
             List<KeyValuePair<string, string>> chips = new List<KeyValuePair<string, string>>();
             List<Color> chipColors = new List<Color>();
+            if (news > 0) { chips.Add(new KeyValuePair<string, string>("respostas", news + (news == 1 ? " resposta no PR" : " respostas nos PRs"))); chipColors.Add(ReviewColor); }
             if (overdue > 0) { chips.Add(new KeyValuePair<string, string>("atrasadas", overdue + " atrasada" + (overdue == 1 ? "" : "s"))); chipColors.Add(Theme.Critical); }
             if (stale > 0) { chips.Add(new KeyValuePair<string, string>("paradas", stale + " parada" + (stale == 1 ? "" : "s"))); chipColors.Add(StaleColor); }
             foreach (TaskState s in TaskState.All)
@@ -890,7 +909,8 @@ namespace ClaudeUsageWidget
                     if (t.Done) { done++; continue; }
                     if (filter == "atrasadas" && !t.Overdue) continue;
                     if (filter == "paradas" && !t.Stale) continue;
-                    if (filter != null && filter != "atrasadas" && filter != "paradas" && t.State != filter) continue;
+                    if (filter == "respostas" && !(t.ReviewNews || t.MergedNews)) continue;
+                    if (filter != null && filter != "atrasadas" && filter != "paradas" && filter != "respostas" && t.State != filter) continue;
                     visible.Add(t);
                 }
                 visible.Sort(CompareTasks);
@@ -903,6 +923,8 @@ namespace ClaudeUsageWidget
 
         static int CompareTasks(TaskItem a, TaskItem b)
         {
+            bool na = a.ReviewNews || a.MergedNews, nb = b.ReviewNews || b.MergedNews;
+            if (na != nb) return na ? -1 : 1;
             int? da = a.DaysLeft, db = b.DaysLeft;
             if (da.HasValue && db.HasValue && da.Value != db.Value) return da.Value.CompareTo(db.Value);
             if (da.HasValue != db.HasValue) return da.HasValue ? -1 : 1;
@@ -1007,6 +1029,7 @@ namespace ClaudeUsageWidget
         }
 
         static readonly Color StaleColor = Theme.ColorFromHex("#B8A27A");
+        static readonly Color ReviewColor = Theme.ColorFromHex("#2BB3A3");
 
         float DrawTask(Graphics g, float y, List<Hit> h, TaskItem t)
         {
@@ -1035,13 +1058,17 @@ namespace ClaudeUsageWidget
                 if (meta.Count > 0) details.Add(string.Join("  ·  ", meta.ToArray()));
                 if (!string.IsNullOrEmpty(t.Ramo)) details.Add("ramo  " + t.Ramo);
                 if (t.Git != null) details.Add("git  " + t.Git.Describe() + "  (" + t.Git.Name + ")");
+                if (t.PrInfo != null) details.Add("PR #" + t.Pr + "  ·  " + (t.PrInfo.State ?? "?").ToLowerInvariant() +
+                    (t.PrInfo.LastReviewAt.HasValue ? "  ·  última revisão " + t.PrInfo.LastReviewAt.Value.ToString("d/MM HH:mm") : ""));
                 string upd = t.Updated.HasValue ? "atualizado " + t.Updated.Value.ToString("d MMM", Fmt.PT) : "sem data de atualização";
                 if (t.StaleDays.HasValue && t.StaleDays.Value > 0) upd += " (há " + t.StaleDays.Value + " d)";
                 details.Add(upd + "  ·  " + t.Id);
                 foreach (string d in details) nh += g.MeasureString(d, F(11.5f, false), (int)(W - Pad * 2 - 30)).Height + 3;
                 nh += 6;
-                if (openPath != null) nh += 26;
+                if (openPath != null || t.PrInfo != null) nh += 26;
             }
+            bool news = t.ReviewNews || t.MergedNews;
+            if (news) nh += 24;
             float rh = 46 + nh;
             RectangleF r = new RectangleF(Pad, y, W - Pad * 2, rh);
             CardBg(g, r, hoverKey == key);
@@ -1072,23 +1099,52 @@ namespace ClaudeUsageWidget
                     new RectangleF(after + 22, r.Y + 27, r.Right - after - 34, 16));
             }
 
+            // Resposta nova no PR: faixa destacada por baixo da linha de estado
+            if (news)
+            {
+                RectangleF nr = new RectangleF(r.X + 18, r.Y + 45, r.Width - 30, 20);
+                Fill(g, nr, 6, Color.FromArgb(38, ReviewColor));
+                DrawBubble(g, nr.X + 7, nr.Y + 5, ReviewColor);
+                TextBox(g, Fmt.ReviewText(t) + (t.MergedNews ? "" : "  — atualizar a tarefa"), F(11.5f, true),
+                    Theme.Lighten(ReviewColor, 0.3), new RectangleF(nr.X + 24, nr.Y + 2, nr.Width - 30, 17));
+            }
+
             // Cartão primeiro; os botões (desenhados depois) têm prioridade no clique
             h.Add(new Hit { R = r, Key = key, Act = delegate { Toggle(expanded, key); } });
 
             if (open)
             {
-                float dy = r.Y + 46;
+                float dy = r.Y + 46 + (news ? 24 : 0);
                 foreach (string d in details)
                     dy += Wrap(g, d, F(11.5f, false), d == t.Nota ? Theme.InkSecondary : Theme.InkMuted, r.X + 18, dy, W - Pad * 2 - 30) + 3;
+                float bx = r.X + 18, by = dy + 6;
+                if (t.PrInfo != null)
+                {
+                    string url = "https://github.com/" + t.PrInfo.Repo + "/pull/" + t.PrInfo.Number;
+                    bx += ActionButton(g, h, "Ver PR #" + t.PrInfo.Number, key + ":pr", bx, by, delegate
+                    {
+                        try { Process.Start(url); } catch { }
+                    }) + 6;
+                }
                 if (openPath != null)
                 {
-                    float bx = r.X + 18, by = dy + 6;
                     string p = openPath;
                     bx += ActionButton(g, h, "Abrir no VS Code", key + ":code", bx, by, delegate { OpenInCode(p); }) + 6;
                     ActionButton(g, h, "Abrir pasta", key + ":dir", bx, by, delegate { OpenFolder(p); });
                 }
             }
             return y + rh + 6;
+        }
+
+        // Balão de conversa
+        static void DrawBubble(Graphics g, float x, float y, Color c)
+        {
+            using (SolidBrush b = new SolidBrush(c))
+            {
+                RectangleF body = new RectangleF(x, y, 12, 8.5f);
+                using (GraphicsPath p = Theme.RoundedRect(body, 2.5f)) g.FillPath(b, p);
+                g.FillPolygon(b, new PointF[] { new PointF(x + 3, y + 8), new PointF(x + 3, y + 11.5f), new PointF(x + 6.5f, y + 8) });
+            }
         }
 
         float ActionButton(Graphics g, List<Hit> h, string label, string key, float x, float y, Action act)

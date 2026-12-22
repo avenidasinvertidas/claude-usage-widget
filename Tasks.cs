@@ -43,6 +43,32 @@ namespace ClaudeUsageWidget
     class TaskItem
     {
         public string Id, Title, State, With, Ramo, Pasta, Nota;
+        public int? Pr;          // número do PR (campo "pr", ou "#123" no início do título)
+        public string Repo;      // "dono/repo" (campo "repo"; senão o remote do projeto)
+        public PrInfo PrInfo;    // o que o GitHub diz desse PR
+
+        public DateTime? LastTouch { get { return Updated ?? FileUpdated; } }
+
+        // Quem revê escreveu no PR depois da última atualização da tarefa
+        public bool ReviewNews
+        {
+            get
+            {
+                if (Done || PrInfo == null || !PrInfo.LastReviewAt.HasValue) return false;
+                DateTime? u = LastTouch;
+                return !u.HasValue || PrInfo.LastReviewAt.Value > u.Value;
+            }
+        }
+
+        // PR já fundido mas a tarefa ainda não diz isso
+        public bool MergedNews
+        {
+            get
+            {
+                return PrInfo != null && PrInfo.State == "MERGED" &&
+                    (State == "aprovacao" || State == "em_construcao" || State == "por_testar");
+            }
+        }
         public DateTime? PrazoInicio, PrazoFim, Updated;
         public string Project, ProjectFolder;
         public DateTime? FileUpdated; // "atualizado" do ficheiro, se a tarefa não tiver o seu
@@ -200,6 +226,17 @@ namespace ClaudeUsageWidget
                             t.Updated = Date(Str(d, "atualizado"));
                             t.ProjectFolder = p.Folder;
                             t.FileUpdated = p.Updated;
+                            t.Repo = Str(d, "repo");
+                            int prn;
+                            string prs = Str(d, "pr");
+                            if (prs != null && int.TryParse(prs.TrimStart('#'), NumberStyles.Integer, CultureInfo.InvariantCulture, out prn)) t.Pr = prn;
+                            else if (t.State != "por_construir" && t.State != "bloqueado")
+                            {
+                                // Só se deduz do título em tarefas que estão no próprio PR
+                                // (uma "por construir" com "#34" costuma ser um seguimento)
+                                Match pm = TitlePrRx.Match(t.Title);
+                                if (pm.Success) t.Pr = int.Parse(pm.Groups[1].Value, CultureInfo.InvariantCulture);
+                            }
                             if (!t.Expired) p.Tasks.Add(t);
                         }
                     }
@@ -211,7 +248,36 @@ namespace ClaudeUsageWidget
                 }
                 list.Add(p);
             }
+
+            // Filtro das pastas raiz escolhidas no menu (vazio = todas)
+            List<string> folders = new List<string>();
+            foreach (ProjectStatus p in list) if (!string.IsNullOrEmpty(p.Folder)) folders.Add(p.Folder);
+            AllFolders = folders;
+            string[] roots = Settings.Roots.ToArray();
+            int hidden = 0;
+            if (roots.Length > 0)
+            {
+                List<ProjectStatus> kept = new List<ProjectStatus>();
+                foreach (ProjectStatus p in list)
+                {
+                    bool inside = false;
+                    foreach (string r in roots) if (IsUnder(p.Folder, r)) inside = true;
+                    if (inside) kept.Add(p); else hidden++;
+                }
+                list = kept;
+            }
+            HiddenCount = hidden;
             return list;
+        }
+
+        public static volatile int HiddenCount;
+        public static List<string> AllFolders = new List<string>();
+
+        public static bool IsUnder(string path, string root)
+        {
+            if (string.IsNullOrEmpty(path) || string.IsNullOrEmpty(root)) return false;
+            string p = NormPath(path) + "\\", r = NormPath(root) + "\\";
+            return p.StartsWith(r, StringComparison.OrdinalIgnoreCase);
         }
 
         static string ReadShared(string f)
@@ -252,6 +318,29 @@ namespace ClaudeUsageWidget
         }
 
         // Liga cada tarefa ao worktree correspondente (por pasta ou por ramo)
+        // "#117 ...", "GS #34: ...", "FH #119 ..." — só um PR no início do título
+        static readonly Regex TitlePrRx = new Regex(@"^\s*(?:[A-Z]{2,4}\s+)?#(\d+)(?![\d\u2013\-])\b");
+
+        public static string PrKey(TaskItem t, Dictionary<string, string> repoByFolder)
+        {
+            if (!t.Pr.HasValue) return null;
+            string repo = t.Repo;
+            if (repo == null && t.ProjectFolder != null) repoByFolder.TryGetValue(NormPath(t.ProjectFolder), out repo);
+            return repo == null ? null : repo + "#" + t.Pr.Value;
+        }
+
+        public static void LinkPrs(List<ProjectStatus> projects, Dictionary<string, string> repoByFolder, Dictionary<string, PrInfo> prs)
+        {
+            foreach (ProjectStatus p in projects)
+                foreach (TaskItem t in p.Tasks)
+                {
+                    t.PrInfo = null;
+                    string k = PrKey(t, repoByFolder);
+                    PrInfo info;
+                    if (k != null && prs.TryGetValue(k, out info)) t.PrInfo = info;
+                }
+        }
+
         public static void LinkGit(List<ProjectStatus> projects)
         {
             foreach (ProjectStatus p in projects)
@@ -302,7 +391,7 @@ namespace ClaudeUsageWidget
             }
         }
 
-        static string Run(string dir, string args)
+        public static string Run(string dir, string args)
         {
             try
             {
@@ -405,6 +494,16 @@ namespace ClaudeUsageWidget
             string name = char.ToUpperInvariant(keep[0][0]) + keep[0].Substring(1);
             keep.RemoveAt(0);
             return keep.Count > 0 ? name + " " + string.Join(".", keep.ToArray()) : name;
+        }
+
+        // "Manuel pediu mudanças · 22/12 15:51" / "PR fundido"
+        public static string ReviewText(TaskItem t)
+        {
+            if (t.MergedNews) return "PR #" + t.Pr + " fundido";
+            if (t.PrInfo == null || !t.PrInfo.LastReviewAt.HasValue) return "";
+            DateTime at = t.PrInfo.LastReviewAt.Value;
+            string when = at.Date == DateTime.Now.Date ? at.ToString("HH:mm") : at.ToString("d/MM HH:mm");
+            return t.PrInfo.Reviewer + " " + t.PrInfo.Kind + " · " + when;
         }
 
         // Texto do prazo e cor (para o crachá na lista de tarefas)
